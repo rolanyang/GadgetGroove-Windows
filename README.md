@@ -1,4 +1,5 @@
 # GadgetGroove-Windows
 
-Claude port of Brian Hoffman's clever Alexa Gadgets Protocol hack  to control toys triggered by <br>
+Claude port of Brian Hoffman's clever hack of the deprecated Alexa Gadgets Protocol<br>
+Revive your bricked Alexa toy!<br>
 See [https://github.com/hoffmabc/gadget-groove] for more information.
