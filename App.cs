@@ -32,7 +32,7 @@ static class Log
 
 enum Mode { SystemAudio, Spotify, Manual }
 
-class Tray : ApplicationContext
+partial class Tray : ApplicationContext
 {
     const string Key = @"Software\GadgetGroove";
     readonly NotifyIcon icon = new NotifyIcon();
@@ -43,11 +43,15 @@ class Tray : ApplicationContext
     readonly SpeechSynthesizer voice = new SpeechSynthesizer();
 
     Mode mode;
+    int swayBpm = 60;
     int sensitivity = 1; // 0 high, 1 medium, 2 low
     string deviceName = "No gadget", track, lastText = "Hello! I'm ready to groove.";
     bool active, manual, userStopped, speaking;
     DateTime above, below, nextSpotify, lastViseme;
     Prompt prompt;
+
+    // Signalled when a second copy is launched.
+    readonly EventWaitHandle showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "GadgetGrooveShow");
 
     public Tray()
     {
@@ -55,6 +59,7 @@ class Tray : ApplicationContext
         {
             mode = (Mode)(int)k.GetValue("Mode", 0);
             sensitivity = (int)k.GetValue("Sensitivity", 1);
+            swayBpm = Math.Max(1, Math.Min(250, (int)k.GetValue("SwayBpm", 60)));
             ulong saved;
             if (ulong.TryParse((string)k.GetValue("Address", ""), out saved)) gadget.Address = saved;
             deviceName = (string)k.GetValue("Name", deviceName);
@@ -66,9 +71,7 @@ class Tray : ApplicationContext
         }
 
         voice.SetOutputToDefaultAudioDevice();
-        // Deep, slow "cyborg" voice. Keeps the default voice if no male voice is installed.
-        voice.SelectVoiceByHints(VoiceGender.Male);
-        voice.Rate = -3;
+        LoadVoice();
         voice.VisemeReached += OnViseme;
         voice.SpeakCompleted += OnSpoken;
 
@@ -79,6 +82,9 @@ class Tray : ApplicationContext
         Build();
         ApplyMode();
         timer.Tick += (s, e) => Tick();
+        CreateWindow();
+        ShowWindow();
+        icon.DoubleClick += (s, e) => ShowWindow();
         timer.Start();
     }
 
@@ -93,6 +99,13 @@ class Tray : ApplicationContext
         gadget.Select(d.Address);
         Save("Address", d.Address.ToString());
         Save("Name", d.Name);
+        if (deviceBox != null)
+        {
+            devices = new List<Device> { d };
+            deviceBox.Items.Clear();
+            deviceBox.Items.Add(d.Name);
+            deviceBox.SelectedIndex = 0;
+        }
     }
 
     static ToolStripMenuItem Item(string text, Action click, bool check = false)
@@ -106,7 +119,7 @@ class Tray : ApplicationContext
     string Status()
     {
         if (speaking) return "Talking";
-        if (gadget.Dancing) return "Dancing (" + gadget.Bpm + " BPM)";
+        if (gadget.Dancing) return (gadget.Move ?? "Dancing") + (gadget.Move == "Twerking" ? "" : " (" + gadget.Bpm + " BPM)");
         if (gadget.State == "Asleep") return "Gadget asleep: tap its button";
         if (gadget.Address == 0) return "Pair and select a gadget";
         return gadget.State + ": " + deviceName;
@@ -115,6 +128,7 @@ class Tray : ApplicationContext
     void Build()
     {
         menu.Items.Clear();
+        menu.Items.Add(Item("Open GadgetGroove", ShowWindow));
         menu.Items.Add(Item(Status(), null));
         if (mode == Mode.SystemAudio)
         {
@@ -126,7 +140,10 @@ class Tray : ApplicationContext
         else if (track != null) menu.Items.Add(Item("Track: " + track.Replace("&", "&&"), null));
         menu.Items.Add(new ToolStripSeparator());
 
-        menu.Items.Add(Item(gadget.Dancing ? "Stop Dancing" : "Dance Now", ToggleDance));
+        menu.Items.Add(Item(gadget.Dancing || singing ? "Stop Dancing" : "Dance Now", ToggleDance));
+        menu.Items.Add(Item("Twerk", Twerk));
+        menu.Items.Add(Item("Sway (" + swayBpm + " BPM)", Sway));
+        menu.Items.Add(Item("Dance and Sing", DanceAndSing));
         menu.Items.Add(Item("Mouth Talk (Test)", MouthTest));
         menu.Items.Add(Item("Speak Text...", AskSpeak));
         if (speaking) menu.Items.Add(Item("Stop Speaking", () => voice.SpeakAsyncCancelAll()));
@@ -164,12 +181,13 @@ class Tray : ApplicationContext
         menu.Items.Add(devices);
 
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Item("Open Logs", () => { Log.Write("Log opened"); Process.Start("notepad.exe", "\"" + Log.File_ + "\""); }));
+        menu.Items.Add(Item("Open Logs", OpenLogs));
         menu.Items.Add(Item("Quit GadgetGroove", Quit));
     }
 
     void ApplyMode()
     {
+        StopMouth();
         active = manual = userStopped = false;
         track = null;
         gadget.Stop();
@@ -178,14 +196,30 @@ class Tray : ApplicationContext
 
     void ToggleDance()
     {
-        if (gadget.Dancing) { manual = false; userStopped = true; gadget.Stop(); }
+        bool wasSinging = singing;
+        StopMouth();
+        if (gadget.Dancing || wasSinging) { manual = false; userStopped = true; gadget.Stop(); }
         else { manual = true; userStopped = false; gadget.Dance(mode == Mode.SystemAudio ? audio.Bpm : 128, true); }
+    }
+
+    // A chosen move holds off automatic dancing until Stop Dancing or a mode change.
+    void Perform(Action move)
+    {
+        if (speaking) return;
+        manual = true;
+        userStopped = false;
+        move();
     }
 
     void Tick()
     {
         string tip = "GadgetGroove - " + Status();
         icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+        if (showRequest.WaitOne(0)) ShowWindow();
+        if (window.Visible) RefreshWindow();
+        // Stop singing if the movement ends on its own, such as when the gadget disconnects.
+        if (singing && gadget.Dancing) sawDancing = true;
+        if (singing && sawDancing && !gadget.Dancing) StopMouth();
         if (speaking || mode == Mode.Manual) return;
 
         DateTime now = DateTime.UtcNow;
@@ -243,18 +277,48 @@ class Tray : ApplicationContext
         return title;
     }
 
-    void MouthTest()
+    Timer mouth;
+    bool singing, sawDancing;
+
+    // BeginTalk stops any movement, so the sway has to start after it.
+    void DanceAndSing()
     {
-        gadget.BeginTalk();
-        var seq = new Queue<string>("a sil o sil a u sil o a sil e sil o a u sil".Split(' '));
-        var t = new Timer { Interval = 180 };
-        t.Tick += (s, e) =>
-        {
-            if (seq.Count > 0) gadget.Viseme(seq.Dequeue());
-            else { t.Dispose(); gadget.EndTalk(); }
-        };
-        t.Start();
+        if (speaking) return;
+        StartMouth(true);
+        Perform(() => gadget.Sway(swayBpm));
     }
+
+    void MouthTest() { StartMouth(false); }
+
+    // Runs the mouth test once, or over and over until StopMouth.
+    void StartMouth(bool repeat)
+    {
+        StopMouth();
+        gadget.BeginTalk();
+        string[] shapes = "a sil o sil a u sil o a sil e sil o a u sil".Split(' ');
+        int next = 0;
+        singing = repeat;
+        sawDancing = false;
+        mouth = new Timer { Interval = 180 };
+        mouth.Tick += (s, e) =>
+        {
+            if (next == shapes.Length && !repeat) StopMouth();
+            else gadget.Viseme(shapes[next++ % shapes.Length]);
+        };
+        mouth.Start();
+    }
+
+    void StopMouth()
+    {
+        if (mouth == null) return;
+        mouth.Dispose();
+        mouth = null;
+        singing = false;
+        gadget.EndTalk();
+    }
+
+    void Twerk() { StopMouth(); Perform(gadget.Twerk); }
+    void Sway() { StopMouth(); Perform(() => gadget.Sway(swayBpm)); }
 
     void AskSpeak()
     {
@@ -268,17 +332,23 @@ class Tray : ApplicationContext
             f.Controls.AddRange(new Control[] { box, ok, no });
             f.AcceptButton = ok;
             f.CancelButton = no;
-            if (f.ShowDialog() != DialogResult.OK || box.Text.Trim().Length == 0) return;
-            lastText = box.Text.Trim();
+            if (f.ShowDialog() != DialogResult.OK) return;
+            Speak(box.Text);
         }
+    }
+
+    void Speak(string text)
+    {
+        if (text.Trim().Length == 0) return;
+        lastText = text.Trim();
+        speakBox.Text = lastText;
         voice.SpeakAsyncCancelAll();
+        StopMouth();
         speaking = true;
         manual = false;
         gadget.BeginTalk();
-        prompt = voice.SpeakSsmlAsync(
-            "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
-            "<prosody pitch='x-low' range='x-low'>" + System.Security.SecurityElement.Escape(lastText) +
-            "</prosody></speak>");
+        voice.Rate = speed;
+        prompt = voice.SpeakSsmlAsync(Ssml(lastText));
     }
 
     // Windows' 22 SAPI viseme ids mapped to the gadget's mouth shapes
@@ -316,6 +386,7 @@ class Tray : ApplicationContext
     void Quit()
     {
         timer.Stop();
+        StopMouth();
         voice.SpeakAsyncCancelAll();
         audio.Stop();
         gadget.Shutdown();
@@ -329,7 +400,7 @@ class Tray : ApplicationContext
         bool first;
         using (new Mutex(true, "GadgetGroove", out first))
         {
-            if (!first) return;
+            if (!first) { using (var e = new EventWaitHandle(false, EventResetMode.AutoReset, "GadgetGrooveShow")) e.Set(); return; }
             Application.EnableVisualStyles();
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Log.Write("Fatal: " + e.ExceptionObject);
             Log.Write("=== GadgetGroove for Windows starting ===");

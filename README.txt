@@ -5,7 +5,7 @@ SETUP
 2. Double-click build.bat. It uses the C# compiler included with Windows, then starts the app.
 3. Hold the gadget's button until it is in pairing mode. In the tray menu (it may be under
    the ^ arrow) choose Device > Pair New Gadget..., click Scan, select it, click Pair.
-4. Try Dance Now. A paired gadget may show "Not connected" in Windows Settings; that is
+4. Try Dance Now. Closing the window keeps the app in the tray; double-click the icon to reopen. A paired gadget may show "Not connected" in Windows Settings; that is
    fine, because the app opens its own connection.
 
 DIFFERENCES FROM THE MAC APP

@@ -68,6 +68,10 @@ static class Agt
     public static byte[] Timers(bool active) { return State("timers", active ? "active" : "cleared"); }
     public static byte[] Wakeword(bool active) { return State("wakeword", active ? "active" : "cleared"); }
 
+    // persistVisualIndicator and playAudioIndicator both on
+    public static byte[] SetIndicator() { return Directive("Notifications", "SetIndicator", Cat(Num(1, 1), Num(2, 1))); }
+    public static byte[] ClearIndicator() { return Directive("Notifications", "ClearIndicator", new byte[0]); }
+
     public static byte[] Tempo(int bpm)
     {
         bpm = Math.Max(0, Math.Min(250, bpm));

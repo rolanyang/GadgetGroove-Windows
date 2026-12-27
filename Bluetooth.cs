@@ -92,6 +92,8 @@ class Gadget
     volatile string state = "Disconnected";
     public ulong Address;
 
+    volatile string move; // "Twerking" or "Swaying"; null for a normal dance
+    public string Move { get { return move; } }
     public bool Dancing { get { return dancing; } }
     public int Bpm { get { return bpm; } }
     public string State { get { return state; } }
@@ -110,10 +112,11 @@ class Gadget
             try
             {
                 if (queue.TryTake(out a, 250)) a();
-                if (dancing && DateTime.UtcNow >= nextKeepalive)
+                if (dancing && move != "Twerking" && DateTime.UtcNow >= nextKeepalive)
                 {
                     nextKeepalive = DateTime.UtcNow.AddSeconds(8);
-                    if (Send(Agt.Timers(true))) { Thread.Sleep(150); Send(Agt.Tempo(bpm)); }
+                    if (move == "Swaying") Send(Agt.Tempo(bpm));
+                    else if (Send(Agt.Timers(true))) { Thread.Sleep(150); Send(Agt.Tempo(bpm)); }
                 }
                 Drain();
             }
@@ -125,9 +128,10 @@ class Gadget
     void Drain()
     {
         if (socket == null || !socket.Poll(0, SelectMode.SelectRead)) return;
-        int n = socket.Receive(new byte[512]);
+        var buffer = new byte[1024];
+        int n = socket.Receive(buffer);
         if (n == 0) Close("Disconnected");
-        else Log.Write("RX " + n + " bytes");
+        else Log.Write("RX " + BitConverter.ToString(buffer, 0, n));
     }
 
     void Close(string newState)
@@ -135,6 +139,7 @@ class Gadget
         if (socket != null) socket.Close();
         socket = null;
         dancing = false;
+        move = null;
         state = newState;
     }
 
@@ -208,12 +213,53 @@ class Gadget
     {
         if (!dancing) return;
         dancing = false;
+        bool indicator = move == "Twerking";
+        move = null;
+        if (indicator) { Send(Agt.ClearIndicator()); return; }
         Send(Agt.Timers(false));
         Thread.Sleep(100);
         Send(Agt.Tempo(0));
     }
 
     public void Stop() { Post(Stop_); }
+
+    // Changes the speed of a sway that is already running.
+    public void SwayTempo(int tempo)
+    {
+        Post(() =>
+        {
+            if (move != "Swaying" || !Send(Agt.Tempo(tempo))) return;
+            Log.Write("Sent MusicData.Tempo " + tempo);
+            bpm = tempo;
+        });
+    }
+
+    public void Twerk()
+    {
+        Post(() =>
+        {
+            Stop_();
+            if (!Connect(true)) return;
+            if (!Send(Agt.SetIndicator())) return;
+            Log.Write("Sent Notifications.SetIndicator");
+            move = "Twerking";
+            dancing = true;
+        });
+    }
+
+    public void Sway(int tempo)
+    {
+        Post(() =>
+        {
+            Stop_();
+            if (!Connect(true) || !Send(Agt.Tempo(tempo))) return;
+            Log.Write("Sent MusicData.Tempo " + tempo);
+            bpm = tempo;
+            move = "Swaying";
+            dancing = true;
+            nextKeepalive = DateTime.UtcNow.AddSeconds(8);
+        });
+    }
     public void BeginTalk() { Post(() => { Stop_(); if (Connect(true)) Send(Agt.Wakeword(true)); }); }
     public void Viseme(string v) { Post(() => Send(Agt.Viseme(v))); }
     public void EndTalk() { Post(() => { if (Send(Agt.Viseme("sil"))) { Thread.Sleep(100); Send(Agt.Wakeword(false)); } }); }
